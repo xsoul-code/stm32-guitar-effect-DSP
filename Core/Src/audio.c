@@ -5,7 +5,6 @@
 #include <string.h>
 #include "distortion.h"
 
-
 volatile AudioParams audio_params = {
 	.bypass             = 0,
 	.fx_dist            = 0,        // po włączeniu czysty dźwięk (przester jest najgłośniejszy)
