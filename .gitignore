@@ -6,4 +6,6 @@ Thumbs.db
 hs_err_pid31204.log
 *.launch
 hs_err_pid31204.log
-*.launch
+*.launch/
+Debug/
+.vscode/

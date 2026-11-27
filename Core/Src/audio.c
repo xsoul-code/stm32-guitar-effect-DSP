@@ -3,6 +3,8 @@
 #include "effects.h"
 #include "stm32f4xx.h"
 #include <string.h>
+#include "distortion.h"
+
 
 volatile AudioParams audio_params = {
 	.bypass             = 0,
@@ -34,7 +36,7 @@ volatile uint32_t dbg_cycles_max = 0;   // max cykli CPU na jedno Audio_Process 
 #define MIX_HEADROOM 0.5f       // -6 dB zapasu za przesterem, inaczej DIST + echo/pogłos dobija do limitera
 
 // Wygładzone parametry
-static float drive_s, clean_s, clip_s, vol_s, dist_s, bypass_s;
+static float vol_s, bypass_s;
 
 // EQ: 3 biquady (low shelf, peak, high shelf)
 typedef struct {
@@ -116,16 +118,13 @@ void Audio_Update(void)
 
 void Audio_Init(void)
 {
+	Distortion_Init();
 	Chorus_Init();
 	Echo_Init();
 	Reverb_Init();
 	Audio_Update();
 
-	drive_s  = audio_params.drive;
-	clean_s  = audio_params.clean_gain;
-	clip_s   = audio_params.clip_level;
 	vol_s    = audio_params.volume;
-	dist_s   = audio_params.fx_dist != 0;
 	bypass_s = audio_params.bypass != 0;
 
 	// Licznik cykli DWT do pomiaru obciążenia CPU (source: [RM0090])
@@ -150,93 +149,50 @@ void Audio_NextEffect(void)
 	audio_params.fx_reverb = (effect == 4);
 }
 
+static inline void Smooth_Params(void) {
+	
+	vol_s    += SMOOTH * (audio_params.volume - vol_s);
+	bypass_s += SMOOTH * ((audio_params.bypass != 0) - bypass_s);
+}
+
+static inline float EQ_Process(float y) {
+	float out = 0.0f;
+	for (int b = 0; b < 3; b++)
+	{
+		out = eq[b].b0 * y + eq[b].b1 * eq_x1[b] + eq[b].b2 * eq_x2[b]
+					- eq[b].a1 * eq_y1[b] - eq[b].a2 * eq_y2[b];
+		eq_x2[b] = eq_x1[b];
+		eq_x1[b] = y;
+		eq_y2[b] = eq_y1[b];
+		eq_y1[b] = out;
+		y = out;
+	}
+	return out;
+}
+
 // Wszystko liczy się zawsze, przełączniki to tylko płynne miksy. Przerwanie trwa wtedy
 // zawsze tyle samo i zakłócenia od CPU w ADC kodeka są tylko na 24 kHz (poza pasmem).
 void Audio_Process(volatile int16_t *pOut, volatile int16_t *pIn, uint16_t length)
 {
 	uint32_t t0 = DWT->CYCCNT;
 
-	// filtry 1. rzędu y += a * (x - y), source: [Zielinski2005]
-	const float hpf_alpha = 0.05f;      // ~390 Hz przy fs = 48 kHz
-	static float hpf_dc = 0.0f;
-
-	// 2. Filtr dolnoprzepustowy (LPF / Tone) PO przesterze:
-	// Wygładza ostre krawędzie (~5.4 kHz przy fs = 48 kHz)
-	const float tone_alpha = 0.51f;
-	static float tone = 0.0f;
-
-	// poprzednie próbki dla oversamplingu
-	static float tight_prev = 0.0f, os_prev = 0.0f;
-
-	// usuwanie składowej stałej po przesterze (~30 Hz): obcięty sygnał gitary nie jest
-	// symetryczny, a pogłos wzmacnia DC wielokrotnie
-	const float dc_alpha = 0.004f;
-	static float dc = 0.0f;
-
 	for (uint16_t i = 0; i < length; i += 2)
 	{
-		float in = (float)pIn[i];       // gitara tylko na lewym wejściu
+		float in = (float)pIn[i];       // Lewy kanał tylko
+		Smooth_Params();
 
-		drive_s  += SMOOTH * (audio_params.drive - drive_s);
-		clean_s  += SMOOTH * (audio_params.clean_gain - clean_s);
-		clip_s   += SMOOTH * (fmaxf(audio_params.clip_level, 100.0f) - clip_s);
-		vol_s    += SMOOTH * (audio_params.volume - vol_s);
-		dist_s   += SMOOTH * ((audio_params.fx_dist != 0) - dist_s);
-		bypass_s += SMOOTH * ((audio_params.bypass != 0) - bypass_s);
+		float y = Distortion_Apply(in, MIX_HEADROOM);
+		
+		// Korektor 3 pasmowy (3 filtry biquad)
+		y = EQ_Process(y);
 
-		// --- KROK 1: PRE-HPF (odcinanie dudniącego basu przed przesterem) ---
-		hpf_dc += hpf_alpha * (in - hpf_dc);
-		float tight = (in - hpf_dc) * drive_s;
-
-		// --- KROK 2: 4x OVERSAMPLING I HARD CLIP ---
-		// Clip robi harmoniczne ponad 24 kHz, które odbijają się w pasmo (aliasing).
-		// Dlatego clip 4 razy na próbkę w punktach na prostej między próbkami, potem średnia.
-		// source: [Yeh2009] aliasing w przesterze i nadpróbkowanie
-		// średnia z 2 próbek zeruje 24 kHz (zakłócenie od CPU), żeby nie wchodziło do clipa
-		float t = 0.5f * (tight + tight_prev);
-		tight_prev = tight;
-
-		float sum = 0.0f;
-		for (int j = 1; j <= 4; j++)
-		{
-			float u = os_prev + (t - os_prev) * (j / 4.0f);     // punkt na prostej
-			sum += fminf(fmaxf(u, -clip_s), clip_s);            // hard clip (fminf/fmaxf bez skoków, zawsze ten sam czas)
-		}
-		os_prev = t;
-		float x = sum / 4.0f;
-
-		// --- KROK 3: WYRÓWNANIE GŁOŚNOŚCI ---
-		float boost = x * (24000.0f / clip_s);
-
-		// --- KROK 4: POST-LPF (wygładzanie góry) + USUNIĘCIE DC (ten sam filtr co w KROKU 1) ---
-		tone += tone_alpha * (boost - tone);
-		dc += dc_alpha * (tone - dc);
-		float dist = tone - dc;
-
-		// --- KROK 5: CLEAN / DIST (płynne przejście) + ZAPAS ---
-		float clean = in * clean_s;
-		float y = MIX_HEADROOM * (clean + dist_s * (dist - clean));
-
-		// --- KROK 6: EQ (3 biquady, Direct Form 1) ---
-		// source: [BristowJohnson2021]
-		for (int b = 0; b < 3; b++)
-		{
-			float out = eq[b].b0 * y + eq[b].b1 * eq_x1[b] + eq[b].b2 * eq_x2[b]
-			          - eq[b].a1 * eq_y1[b] - eq[b].a2 * eq_y2[b];
-			eq_x2[b] = eq_x1[b];
-			eq_x1[b] = y;
-			eq_y2[b] = eq_y1[b];
-			eq_y1[b] = out;
-			y = out;
-		}
-
-		// --- KROK 7: EFEKTY ---
+		// Przetwarzanie reszty efektów
 		float ch = Chorus_Process(y);
 		float echo = Echo_Process(ch);
 		float rev = Reverb_Process(ch + echo);      // pogłos dostaje to, co słychać z chorusa i echa
 		float out = ch + echo + rev;
 
-		// --- KROK 8: GŁOŚNOŚĆ, BYPASS, OGRANICZNIK ---
+		// głośność bypass i ogranicznik
 		out *= vol_s;
 		out += bypass_s * (in - out);
 		out = fminf(fmaxf(out, -32000.0f), 32000.0f);      // twarde obcięcie tuż pod pełną skalą

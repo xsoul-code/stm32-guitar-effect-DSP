@@ -85,7 +85,6 @@ static void MX_I2S3_Init(void);
 
 static void Audio_Restart(void)
 {
-    // Bez przerwań audio na czas restartu (Audio_Process nie może wejść w połowie)
     HAL_NVIC_DisableIRQ(DMA1_Stream0_IRQn);
     HAL_NVIC_DisableIRQ(DMA1_Stream5_IRQn);
 
@@ -106,7 +105,7 @@ static void Audio_Restart(void)
 
     HAL_I2SEx_TransmitReceive_DMA(&hi2s3, (uint16_t*)i2s_tx_buf,
                                   (uint16_t*)i2s_rx_buf, I2S_BUF_HALFWORDS);
-    __HAL_DMA_DISABLE_IT(&hdma_spi3_tx, DMA_IT_TC);   // TX nie ma callbacków, jego przerwanie to tylko dodatkowe zakłócenia
+    __HAL_DMA_DISABLE_IT(&hdma_spi3_tx, DMA_IT_TC);   
     HAL_Delay(10);
     WM8731_SyncInit(&hi2c1);
 }
@@ -521,11 +520,7 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-// Przerwanie RX DMA (DMA1_Stream0) obsługiwane samemu zamiast HAL_DMA_IRQHandler + callbacków.
-// Obie połówki bufora idą tą samą ścieżką kodu, więc CPU robi to samo co 2 ramki (24 kHz).
-// Przez HAL połówka HT i TC miały inną długość obsługi -> ton 12 kHz i więcej szumu w ADC.
-// Zwraca 0 przy błędzie DMA (TE/DME), wtedy przerwanie obsługuje HAL.
-uint32_t Audio_DMA_RxIRQ(void) // source: [RM0090] rozdz. DMA (flagi HTIF/TCIF w LISR, kasowanie w LIFCR)
+uint32_t Audio_DMA_RxIRQ(void) 
 {
     uint32_t lisr = DMA1->LISR;
 
